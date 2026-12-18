@@ -4,10 +4,17 @@
     <string name="btn_export">Экспорт меток</string>
     <string name="btn_reload">Перезагрузить карту</string>
     <string name="btn_share">Поделиться JSON</string>
+    <string name="btn_export_log">Экспорт лога</string>
+    <string name="btn_copy_log">Копировать</string>
+    <string name="btn_clear_log">Очистить</string>
     <string name="status_idle">Открой карту → войди Google → нажми «Экспорт меток»</string>
     <string name="status_loading">Загрузка карты…</string>
     <string name="status_exporting">Сбор меток…</string>
     <string name="status_done">Готово: %1$d меток, %2$d типов</string>
     <string name="status_empty">Метки не найдены. Войди в аккаунт и подожди загрузки карты.</string>
     <string name="status_error">Ошибка: %1$s</string>
+    <string name="status_render_gone">Процесс WebView упал (%1$s). Нажми «Перезагрузить карту».</string>
+    <string name="log_copied">Лог скопирован в буфер</string>
+    <string name="log_exported">Лог сохранён: %1$s</string>
+    <string name="log_placeholder">Лог готов. Рекламный шум отфильтрован.</string>
 </resources>

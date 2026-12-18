@@ -1,16 +1,25 @@
 package com.appsample.export
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
+import android.net.http.SslError
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.util.Log
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -22,46 +31,94 @@ import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.appsample.export.databinding.ActivityMainBinding
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private var lastExportFile: File? = null
     private var exportScriptB64: String = ""
-    private val logLines = ArrayDeque<String>(MAX_LOG_LINES)
+    private var resolvedUserAgent: String = ""
     private val mainHandler = Handler(Looper.getMainLooper())
     private var popupWebView: WebView? = null
+    private var popupCloseRunnable: Runnable? = null
+    private var delayedDomCheckRunnable: Runnable? = null
+    private var exportTimeoutRunnable: Runnable? = null
+    private var renderProcessDead = false
+
+    private val logLock = Any()
+    private val uiLogLines = ArrayDeque<String>(MAX_UI_LOG_LINES)
+    private val fullLogLines = ArrayDeque<String>()
+    private val blockedByHost = ConcurrentHashMap<String, AtomicInteger>()
+    private val suppressedConsoleCount = AtomicInteger(0)
+    private val suppressedErrorCount = AtomicInteger(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { view, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime(),
+            )
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+
         WebView.setWebContentsDebuggingEnabled(true)
+
+        val wvPkg = WebView.getCurrentWebViewPackage()
+        uiLog(
+            "init android=${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}) " +
+                "device=${Build.MANUFACTURER} ${Build.MODEL} " +
+                "webview=${wvPkg?.packageName ?: "unknown"} ${wvPkg?.versionName ?: "?"}",
+        )
 
         val raw = assets.open(ASSET_JS).readBytes()
         exportScriptB64 = Base64.encodeToString(raw, Base64.NO_WRAP)
         uiLog("asset js bytes=${raw.size} b64=${exportScriptB64.length}")
 
+        resolvedUserAgent = buildCleanUserAgent()
         setupWebView(binding.webView, isPopup = false)
+
         binding.btnExport.setOnClickListener { runExport() }
         binding.btnReload.setOnClickListener { reloadMap() }
         binding.btnShare.setOnClickListener { shareLastExport() }
-        binding.btnClearLog.setOnClickListener {
-            logLines.clear()
-            binding.logText.text = ""
-        }
+        binding.btnExportLog.setOnClickListener { exportLog() }
+        binding.btnCopyLog.setOnClickListener { copyLog() }
+        binding.btnClearLog.setOnClickListener { clearLogs() }
 
         binding.statusText.setText(R.string.status_loading)
         uiLog("loadUrl $MAP_URL")
         binding.webView.loadUrl(MAP_URL)
+    }
+
+    private fun buildCleanUserAgent(): String {
+        return try {
+            val defaultUa = WebSettings.getDefaultUserAgent(this)
+            defaultUa
+                .replace("; wv", "")
+                .replace(Regex("""Version/\d+(\.\d+)*\s*"""), "")
+                .replace(Regex("""\s{2,}"""), " ")
+                .trim()
+        } catch (e: Exception) {
+            uiLog("UA fallback after error: ${e.message}")
+            FALLBACK_CHROME_UA
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -74,6 +131,7 @@ class MainActivity : AppCompatActivity() {
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
+            @Suppress("DEPRECATION")
             databaseEnabled = true
             javaScriptCanOpenWindowsAutomatically = true
             setSupportMultipleWindows(true)
@@ -84,9 +142,10 @@ class MainActivity : AppCompatActivity() {
             builtInZoomControls = true
             displayZoomControls = false
             mediaPlaybackRequiresUserGesture = false
-            // Google OAuth often rejects default WebView UA → white / blocked page
-            userAgentString = CHROME_UA
-            uiLog("UA set (${if (isPopup) "popup" else "main"}): ${userAgentString.take(80)}…")
+            if (resolvedUserAgent.isNotBlank()) {
+                userAgentString = resolvedUserAgent
+            }
+            uiLog("UA (${if (isPopup) "popup" else "main"}): $userAgentString")
         }
 
         if (!isPopup) {
@@ -101,7 +160,14 @@ class MainActivity : AppCompatActivity() {
 
         webView.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
-                val line = "console.${consoleMessage.messageLevel().name} ${consoleMessage.sourceId()}:${consoleMessage.lineNumber()} ${consoleMessage.message()}"
+                if (isNoisyConsoleMessage(consoleMessage)) {
+                    suppressedConsoleCount.incrementAndGet()
+                    return true
+                }
+                val line =
+                    "console.${consoleMessage.messageLevel().name} " +
+                        "${consoleMessage.sourceId()}:${consoleMessage.lineNumber()} " +
+                        consoleMessage.message()
                 uiLog(line)
                 return true
             }
@@ -119,6 +185,7 @@ class MainActivity : AppCompatActivity() {
                 resultMsg: android.os.Message?,
             ): Boolean {
                 uiLog("onCreateWindow dialog=$isDialog gesture=$isUserGesture")
+                closePopup()
                 val popup = WebView(this@MainActivity).apply {
                     layoutParams = FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -127,8 +194,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 popupWebView = popup
                 setupWebView(popup, isPopup = true)
-                // Overlay popup on top of main webview area
-                (binding.webView.parent as? ViewGroup)?.addView(popup)
+                binding.webContainer.addView(popup)
 
                 val transport = resultMsg?.obj as? WebView.WebViewTransport
                 transport?.webView = popup
@@ -143,54 +209,100 @@ class MainActivity : AppCompatActivity() {
         }
 
         webView.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?,
+            ): WebResourceResponse? {
+                if (request == null || request.isForMainFrame) return null
+                val uri = request.url ?: return null
+                val scheme = uri.scheme?.lowercase(Locale.ROOT)
+                if (scheme != "http" && scheme != "https") return null
+                val host = uri.host?.lowercase(Locale.ROOT) ?: return null
+                if (!isBlockedAdHost(host)) return null
+
+                blockedByHost.computeIfAbsent(host) { AtomicInteger(0) }.incrementAndGet()
+                val path = uri.encodedPath?.lowercase(Locale.ROOT).orEmpty()
+                val isJs = path.endsWith(".js") || path.endsWith(".mjs")
+                val headers = buildMap {
+                    val origin = request.requestHeaders?.get("Origin")
+                        ?: request.requestHeaders?.get("origin")
+                    if (!origin.isNullOrBlank()) {
+                        put("Access-Control-Allow-Origin", origin)
+                        put("Access-Control-Allow-Credentials", "true")
+                    } else {
+                        put("Access-Control-Allow-Origin", "*")
+                    }
+                    put("Cache-Control", "max-age=3600")
+                }
+                return if (isJs) {
+                    WebResourceResponse(
+                        "application/javascript",
+                        "utf-8",
+                        200,
+                        "OK",
+                        headers,
+                        ByteArrayInputStream("/* blocked */".toByteArray(StandardCharsets.UTF_8)),
+                    )
+                } else {
+                    WebResourceResponse(
+                        "text/plain",
+                        "utf-8",
+                        200,
+                        "OK",
+                        headers,
+                        ByteArrayInputStream(ByteArray(0)),
+                    )
+                }
+            }
+
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 request: WebResourceRequest?,
             ): Boolean {
-                val url = request?.url?.toString().orEmpty()
-                uiLog("nav ${if (request?.isRedirect == true) "redirect" else "load"} $url")
-                // Keep Google / AppSample inside WebView
-                return false
+                val uri = request?.url ?: return false
+                val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+                val url = uri.toString()
+                if (scheme in ALLOWED_SCHEMES) {
+                    uiLog("nav ${if (request.isRedirect) "redirect" else "load"} $url")
+                    return false
+                }
+                uiLog("nav blocked non-http scheme=$scheme url=$url")
+                return true
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                uiLog("onPageStarted $url")
-                if (!isPopup) binding.statusText.text = "Загрузка: ${url?.take(60)}…"
+                uiLog("onPageStarted (${if (isPopup) "popup" else "main"}) $url")
+                if (!isPopup) {
+                    cancelDelayedDomCheck()
+                    binding.statusText.text = "Загрузка: ${url?.take(60)}…"
+                }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
-                uiLog("onPageFinished $url")
+                uiLog("onPageFinished (${if (isPopup) "popup" else "main"}) $url")
                 CookieManager.getInstance().flush()
                 if (isPopup) {
-                    // If popup landed back on appsample, close and refresh main
-                    if (url?.contains("appsample.com") == true && url.contains("accounts.google.com") != true) {
-                        uiLog("popup returned to appsample → close")
-                        mainHandler.postDelayed({
+                    if (isAppSampleHost(url)) {
+                        uiLog("popup returned to appsample → close & reload")
+                        cancelPopupClose()
+                        val runnable = Runnable {
+                            popupCloseRunnable = null
+                            if (isFinishing || isDestroyed) return@Runnable
                             closePopup()
-                            binding.webView.reload()
-                        }, 400)
+                            if (!renderProcessDead) binding.webView.reload()
+                        }
+                        popupCloseRunnable = runnable
+                        mainHandler.postDelayed(runnable, 600)
                     }
                     return
                 }
-                injectExportLibrary(webView)
-                binding.statusText.text = "Страница: ${url?.substringAfter("://")?.take(48)}"
-                // Diagnose blank page: body size / title
-                view?.evaluateJavascript(
-                    """
-                    (function(){
-                      var b = document.body;
-                      return JSON.stringify({
-                        title: document.title,
-                        ready: document.readyState,
-                        bodyLen: b ? (b.innerText||'').length : -1,
-                        childCount: b ? b.children.length : -1,
-                        url: location.href
-                      });
-                    })();
-                    """.trimIndent(),
-                ) { result ->
-                    uiLog("dom $result")
+
+                if (isAppSampleHost(url)) {
+                    injectExportLibrary(webView)
                 }
+                binding.statusText.text = "Страница: ${url?.substringAfter("://")?.take(48)}"
+                dumpDom(view, "finish")
+                scheduleDelayedDomCheck(view)
             }
 
             override fun onReceivedError(
@@ -198,14 +310,21 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest?,
                 error: WebResourceError?,
             ) {
+                val reqUrl = request?.url?.toString().orEmpty()
                 if (request?.isForMainFrame == true) {
-                    uiLog("ERROR main ${error?.errorCode} ${error?.description} ${request.url}")
-                    binding.statusText.text = getString(
-                        R.string.status_error,
-                        "${error?.errorCode} ${error?.description}",
-                    )
+                    uiLog("ERROR main ${error?.errorCode} ${error?.description} $reqUrl")
+                    if (!isPopup) {
+                        binding.statusText.text = getString(
+                            R.string.status_error,
+                            "${error?.errorCode} ${error?.description}",
+                        )
+                    }
                 } else {
-                    uiLog("ERROR res ${error?.errorCode} ${request?.url}")
+                    if (isBlockedAdHost(request?.url?.host)) {
+                        suppressedErrorCount.incrementAndGet()
+                    } else {
+                        uiLog("ERROR res ${error?.errorCode} ${error?.description} $reqUrl")
+                    }
                 }
             }
 
@@ -214,14 +333,108 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest?,
                 errorResponse: WebResourceResponse?,
             ) {
+                val reqUrl = request?.url?.toString().orEmpty()
                 if (request?.isForMainFrame == true) {
-                    uiLog("HTTP ${errorResponse?.statusCode} ${request.url}")
+                    uiLog("HTTP main ${errorResponse?.statusCode} ${errorResponse?.reasonPhrase} $reqUrl")
+                } else if (!isBlockedAdHost(request?.url?.host)) {
+                    val code = errorResponse?.statusCode ?: 0
+                    if (code >= 400) {
+                        uiLog("HTTP res $code $reqUrl")
+                    }
                 }
+            }
+
+            override fun onReceivedSslError(
+                view: WebView?,
+                handler: SslErrorHandler?,
+                error: SslError?,
+            ) {
+                uiLog("SSL ERROR primary=${error?.primaryError} url=${error?.url}")
+                handler?.cancel()
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?,
+            ): Boolean {
+                val crashed = detail?.didCrash() == true
+                val priority = detail?.rendererPriorityAtExit()
+                uiLog(
+                    "RENDER_PROCESS_GONE (${if (view == popupWebView) "popup" else "main"}) " +
+                        "crashed=$crashed priority=$priority",
+                )
+                if (view == popupWebView) {
+                    closePopup()
+                } else {
+                    renderProcessDead = true
+                    val reason = if (crashed) "crash" else "killed"
+                    binding.statusText.text = getString(R.string.status_render_gone, reason)
+                    Toast.makeText(
+                        this@MainActivity,
+                        getString(R.string.status_render_gone, reason),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+                return true
             }
         }
     }
 
+    private fun dumpDom(view: WebView?, phase: String) {
+        if (view == null || isFinishing || isDestroyed || renderProcessDead) return
+        view.evaluateJavascript(
+            """
+            (function(){
+              var b = document.body;
+              var de = document.documentElement;
+              var txtLen = b ? (b.innerText || '').trim().length : -1;
+              var out = {
+                title: document.title,
+                ready: document.readyState,
+                url: location.href,
+                w: window.innerWidth,
+                h: window.innerHeight,
+                scrollH: de ? de.scrollHeight : -1,
+                bodyLen: txtLen,
+                childCount: b ? b.children.length : -1,
+                canvas: document.querySelectorAll('canvas').length,
+                img: document.querySelectorAll('img').length,
+                hasLib: !!window.AppSampleExport
+              };
+              if (txtLen <= 0) {
+                var raw = b ? (b.innerHTML || '') : (de ? (de.innerHTML || '') : '');
+                out.html = raw.slice(0, 240);
+              }
+              return JSON.stringify(out);
+            })();
+            """.trimIndent(),
+        ) { result ->
+            uiLog("dom[$phase] $result")
+        }
+    }
+
+    private fun scheduleDelayedDomCheck(view: WebView?) {
+        cancelDelayedDomCheck()
+        val runnable = Runnable {
+            delayedDomCheckRunnable = null
+            dumpDom(view, "2.5s")
+        }
+        delayedDomCheckRunnable = runnable
+        mainHandler.postDelayed(runnable, 2500)
+    }
+
+    private fun cancelDelayedDomCheck() {
+        delayedDomCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+        delayedDomCheckRunnable = null
+    }
+
+    private fun cancelPopupClose() {
+        popupCloseRunnable?.let { mainHandler.removeCallbacks(it) }
+        popupCloseRunnable = null
+    }
+
     private fun closePopup() {
+        cancelPopupClose()
         popupWebView?.let { popup ->
             (popup.parent as? ViewGroup)?.removeView(popup)
             popup.destroy()
@@ -230,19 +443,26 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun injectExportLibrary(webView: WebView = binding.webView) {
+        if (renderProcessDead) return
         val js = """
             (function(){
               var B = '$BRIDGE_NAME';
               function decode(b64) {
                 var s = atob(b64);
-                try { return decodeURIComponent(escape(s)); } catch (e) { return s; }
+                try {
+                  var bytes = new Uint8Array(s.length);
+                  for (var i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i);
+                  return new TextDecoder('utf-8').decode(bytes);
+                } catch (e) {
+                  try { return decodeURIComponent(escape(s)); } catch (e2) { return s; }
+                }
               }
               if (!window.AppSampleExport) {
                 try {
                   eval(decode('$exportScriptB64'));
                   if (window[B] && window[B].log) window[B].log('lib injected ok');
                 } catch (e) {
-                  if (window[B] && window[B].log) window[B].log('eval: ' + e);
+                  if (window[B] && window[B].log) window[B].log('eval error: ' + e);
                 }
               }
               if (!window.AppSampleExport || window.__ASE_WIRED) return;
@@ -257,7 +477,7 @@ class MainActivity : AppCompatActivity() {
                 try {
                   window[B].onProgressJson(JSON.stringify({
                     type: 'APPSAMPLE_PROGRESS',
-                    payload: r.payload,
+                    payload: r.payload || {},
                     sources: r.sources || [],
                     total: r.total || 0,
                     meta: r.meta || {}
@@ -270,16 +490,18 @@ class MainActivity : AppCompatActivity() {
               if (window[B] && window[B].log) window[B].log('bridge wired');
             })();
         """.trimIndent()
-            .replace("\$BRIDGE_NAME", BRIDGE_NAME)
-            .replace("\$exportScriptB64", exportScriptB64)
 
         webView.evaluateJavascript(js) { uiLog("inject callback=$it") }
     }
 
     private fun runExport() {
+        if (renderProcessDead) {
+            Toast.makeText(this, getString(R.string.status_render_gone, "dead"), Toast.LENGTH_SHORT).show()
+            return
+        }
         binding.statusText.setText(R.string.status_exporting)
         binding.btnExport.isEnabled = false
-        uiLog("runExport")
+        uiLog("runExport url=${binding.webView.url}")
         injectExportLibrary()
 
         val js = """
@@ -296,13 +518,15 @@ class MainActivity : AppCompatActivity() {
                 var r = await window.AppSampleExport.exportProgress({
                   format: 'by_type', download: false, copy: false, postMessage: true
                 });
-                window[B].onProgressJson(JSON.stringify({
-                  type: 'APPSAMPLE_PROGRESS',
-                  payload: r.payload || {},
-                  sources: r.sources || [],
-                  total: r.total || 0,
-                  meta: r.meta || {}
-                }));
+                if (!window.__ASE_WIRED) {
+                  window[B].onProgressJson(JSON.stringify({
+                    type: 'APPSAMPLE_PROGRESS',
+                    payload: r.payload || {},
+                    sources: r.sources || [],
+                    total: r.total || 0,
+                    meta: r.meta || {}
+                  }));
+                }
               } catch (e) {
                 window[B].onProgressJson(JSON.stringify({
                   type:'APPSAMPLE_PROGRESS', payload:{}, total:0, sources:[],
@@ -310,13 +534,21 @@ class MainActivity : AppCompatActivity() {
                 }));
               }
             })();
-        """.trimIndent().replace("\$BRIDGE_NAME", BRIDGE_NAME)
+        """.trimIndent()
 
         binding.webView.evaluateJavascript(js, null)
-        binding.btnExport.postDelayed({ binding.btnExport.isEnabled = true }, 10000)
+        exportTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        val timeout = Runnable {
+            exportTimeoutRunnable = null
+            if (!isFinishing && !isDestroyed) binding.btnExport.isEnabled = true
+        }
+        exportTimeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, 15000)
     }
 
     private fun handleProgressJson(json: String) {
+        exportTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        exportTimeoutRunnable = null
         binding.btnExport.isEnabled = true
         uiLog("progressJson len=${json.length}")
         try {
@@ -391,8 +623,114 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun buildDiagnosticReport(): String {
+        val sb = StringBuilder()
+        val now = SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.US).format(Date())
+        val pkgInfo = try {
+            packageManager.getPackageInfo(packageName, 0)
+        } catch (_: Exception) {
+            null
+        }
+        val versionCode = pkgInfo?.let {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) it.longVersionCode
+            else @Suppress("DEPRECATION") it.versionCode.toLong()
+        }
+        val wvPkg = WebView.getCurrentWebViewPackage()
+        val cookieLen = try {
+            CookieManager.getInstance().getCookie(MAP_URL)?.length ?: 0
+        } catch (_: Exception) {
+            -1
+        }
+        val currentUrl = if (renderProcessDead) "<render_process_dead>" else binding.webView.url
+        val currentTitle = if (renderProcessDead) "" else binding.webView.title
+        val totalBlocked = blockedByHost.values.sumOf { it.get() }
+
+        sb.appendLine("=== AppSample Export Diagnostic Log ===")
+        sb.appendLine("Generated: $now")
+        sb.appendLine("App: $packageName ${pkgInfo?.versionName ?: "?"} ($versionCode)")
+        sb.appendLine("Android: ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
+        sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}")
+        sb.appendLine("WebView: ${wvPkg?.packageName ?: "unknown"} ${wvPkg?.versionName ?: "?"}")
+        sb.appendLine("UA: $resolvedUserAgent")
+        sb.appendLine("Current URL: $currentUrl")
+        sb.appendLine("Current Title: $currentTitle")
+        sb.appendLine("Popup open: ${popupWebView != null}")
+        sb.appendLine("Render dead: $renderProcessDead")
+        sb.appendLine("Map cookie present: ${cookieLen > 0} (len=$cookieLen)")
+        sb.appendLine("Blocked ad requests: $totalBlocked")
+        if (blockedByHost.isNotEmpty()) {
+            blockedByHost.entries
+                .sortedByDescending { it.value.get() }
+                .forEach { (host, count) ->
+                    sb.appendLine("  - $host: ${count.get()}")
+                }
+        }
+        sb.appendLine("Suppressed ad console msgs: ${suppressedConsoleCount.get()}")
+        sb.appendLine("Suppressed ad res errors: ${suppressedErrorCount.get()}")
+        sb.appendLine()
+        sb.appendLine("--- Events ---")
+        synchronized(logLock) {
+            for (line in fullLogLines) {
+                sb.appendLine(line)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun exportLog() {
+        try {
+            val report = buildDiagnosticReport()
+            val dir = File(filesDir, "logs").apply { mkdirs() }
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val file = File(dir, "appsample_log_$stamp.txt")
+            file.writeText(report, StandardCharsets.UTF_8)
+            File(dir, "latest.log").writeText(report, StandardCharsets.UTF_8)
+
+            Toast.makeText(this, getString(R.string.log_exported, file.name), Toast.LENGTH_SHORT).show()
+            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+            startActivity(
+                Intent.createChooser(
+                    Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        putExtra(Intent.EXTRA_SUBJECT, "AppSample Export log ($stamp)")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    },
+                    getString(R.string.btn_export_log),
+                ),
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "exportLog", e)
+            uiLog("exportLog error: ${e.message}")
+            Toast.makeText(this, "Ошибка экспорта лога: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun copyLog() {
+        val report = buildDiagnosticReport()
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("AppSample Export Log", report))
+        Toast.makeText(this, R.string.log_copied, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun clearLogs() {
+        synchronized(logLock) {
+            uiLogLines.clear()
+            fullLogLines.clear()
+        }
+        blockedByHost.clear()
+        suppressedConsoleCount.set(0)
+        suppressedErrorCount.set(0)
+        binding.logText.setText(R.string.log_placeholder)
+    }
+
     private fun reloadMap() {
+        if (renderProcessDead) {
+            recreate()
+            return
+        }
         closePopup()
+        cancelDelayedDomCheck()
         binding.statusText.setText(R.string.status_loading)
         binding.btnShare.isEnabled = false
         uiLog("reload $MAP_URL")
@@ -401,27 +739,53 @@ class MainActivity : AppCompatActivity() {
 
     private fun uiLog(msg: String) {
         Log.i(TAG, msg)
-        val line = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date()) + " " + msg
-        runOnUiThread {
-            if (logLines.size >= MAX_LOG_LINES) logLines.removeFirst()
-            logLines.addLast(line)
-            binding.logText.text = logLines.joinToString("\n")
-            binding.logScroll.post { binding.logScroll.fullScroll(android.view.View.FOCUS_DOWN) }
+        val line = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date()) + " " + msg
+        synchronized(logLock) {
+            if (fullLogLines.size >= MAX_FULL_LOG_LINES) fullLogLines.removeFirst()
+            fullLogLines.addLast(line)
+            if (uiLogLines.size >= MAX_UI_LOG_LINES) uiLogLines.removeFirst()
+            uiLogLines.addLast(line)
         }
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            val text = synchronized(logLock) { uiLogLines.joinToString("\n") }
+            binding.logText.text = text
+            binding.logScroll.post { binding.logScroll.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    private fun isAppSampleHost(url: String?): Boolean {
+        val host = url?.let { Uri.parse(it).host }?.lowercase(Locale.ROOT) ?: return false
+        return host == "appsample.com" || host.endsWith(".appsample.com")
+    }
+
+    private fun isBlockedAdHost(host: String?): Boolean {
+        val h = host?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
+        return BLOCKED_AD_DOMAINS.any { h == it || h.endsWith(".$it") }
+    }
+
+    private fun isNoisyConsoleMessage(msg: ConsoleMessage): Boolean {
+        val srcHost = msg.sourceId()?.let { Uri.parse(it).host }
+        if (isBlockedAdHost(srcHost)) return true
+        val text = msg.message()?.lowercase(Locale.ROOT).orEmpty()
+        return AD_NOISE_SUBSTRINGS.any { text.contains(it) }
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when {
             popupWebView != null -> closePopup()
-            binding.webView.canGoBack() -> binding.webView.goBack()
+            !renderProcessDead && binding.webView.canGoBack() -> binding.webView.goBack()
             else -> super.onBackPressed()
         }
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         closePopup()
-        binding.webView.destroy()
+        if (!renderProcessDead) {
+            binding.webView.destroy()
+        }
         super.onDestroy()
     }
 
@@ -430,11 +794,98 @@ class MainActivity : AppCompatActivity() {
         private const val MAP_URL = "https://genshin-impact-map.appsample.com/"
         private const val ASSET_JS = "appsample-export.js"
         private const val BRIDGE_NAME = "AppSampleAndroid"
-        private const val MAX_LOG_LINES = 80
+        private const val MAX_UI_LOG_LINES = 120
+        private const val MAX_FULL_LOG_LINES = 5000
 
-        /** Desktop Chrome UA — reduces Google "disallowed_useragent" / blank after login */
-        private const val CHROME_UA =
-            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+        private const val FALLBACK_CHROME_UA =
+            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+        private val ALLOWED_SCHEMES = setOf("http", "https", "about", "data", "blob", "javascript")
+
+        private val BLOCKED_AD_DOMAINS = setOf(
+            "nitropay.com",
+            "doubleclick.net",
+            "googlesyndication.com",
+            "googleadservices.com",
+            "googletagservices.com",
+            "adservice.google.com",
+            "crwdcntrl.net",
+            "ad.gt",
+            "id5-sync.com",
+            "criteo.com",
+            "criteo.net",
+            "pubmatic.com",
+            "rubiconproject.com",
+            "openx.net",
+            "casalemedia.com",
+            "adnxs.com",
+            "amazon-adsystem.com",
+            "lijit.com",
+            "bidswitch.net",
+            "scorecardresearch.com",
+            "quantserve.com",
+            "rlcdn.com",
+            "tapad.com",
+            "demdex.net",
+            "bluekai.com",
+            "agkn.com",
+            "pippio.com",
+            "liadm.com",
+            "3lift.com",
+            "indexww.com",
+            "sharethrough.com",
+            "smartadserver.com",
+            "yieldmo.com",
+            "teads.tv",
+            "adsrvr.org",
+            "dotomi.com",
+            "media.net",
+            "33across.com",
+            "taboola.com",
+            "outbrain.com",
+            "prebid.org",
+            "prebid.cloud",
+            "moatads.com",
+            "adsafeprotected.com",
+            "doubleverify.com",
+            "confiant-integrations.net",
+            "trustx.org",
+            "sonobi.com",
+            "kargo.com",
+            "gumgum.com",
+            "undertone.com",
+            "richaudience.com",
+            "improvedigital.com",
+            "smilewanted.com",
+            "sovrn.com",
+            "districtm.io",
+            "yieldlab.net",
+            "adform.net",
+            "smartclip.net",
+            "stickyadstv.com",
+            "tremorhub.com",
+            "spotxchange.com",
+            "smaato.net",
+            "inmobi.com",
+            "hotjar.com",
+            "clarity.ms",
+        )
+
+        private val AD_NOISE_SUBSTRINGS = listOf(
+            "nitroads",
+            "nitropay.com",
+            "id5-sync.com",
+            "hadron.ad.gt",
+            "a.ad.gt",
+            "crwdcntrl.net",
+            "lotame",
+            "doubleclick.net",
+            "googlesyndication.com",
+            "gpt-message",
+            "pubadsservice",
+            "fun-hooks",
+            "prebid",
+        )
     }
 }
