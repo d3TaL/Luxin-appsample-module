@@ -25,7 +25,14 @@
 })(typeof self !== "undefined" ? self : this, function () {
   "use strict";
 
-  const VERSION = "1.1.0";
+  const VERSION = "1.2.0";
+
+  const SENSITIVE_KEY_RE =
+    /auth|token|secret|pass|email|uid|apikey|api_key|credential|cookie|session|refresh|jwt|phone|photo|id_token|sts|firebase/i;
+  const INTERESTING_STORAGE_RE =
+    /progress|found|collect|marker|mapFound|gim_|appsample|save|state|store|check|mark|pin|user|sync|persist/i;
+  const INTERESTING_STORE_KEY_RE =
+    /found|collect|progress|mark|pin|map|save|sync|filter|check|item|data|store|state|label|layer|node|^o\d+$/i;
 
   // ---------------------------------------------------------------------------
   // Helpers
@@ -74,19 +81,74 @@
     return String(id).replace(/^o/i, "");
   }
 
-  /** Merge many partial maps into one { type: Set<id> } */
+  function isIdPrimitive(val) {
+    return (
+      (typeof val === "string" && val.length > 0 && val.length <= 32) ||
+      (typeof val === "number" && Number.isFinite(val))
+    );
+  }
+
+  function extractIdList(v) {
+    if (v == null) return [];
+    if (v instanceof Set) {
+      const out = [];
+      for (const item of v) {
+        if (isIdPrimitive(item)) out.push(toIdString(item));
+        else if (item && typeof item === "object") {
+          const id = item.id ?? item.markerId ?? item.mid;
+          if (isIdPrimitive(id)) out.push(toIdString(id));
+        }
+      }
+      return out;
+    }
+    if (v instanceof Map) {
+      const out = [];
+      for (const [k, val] of v.entries()) {
+        if (val === true || val === 1 || typeof val === "string") {
+          if (isIdPrimitive(k)) out.push(toIdString(k));
+        }
+      }
+      return out;
+    }
+    if (Array.isArray(v)) {
+      const out = [];
+      for (const item of v) {
+        if (isIdPrimitive(item)) out.push(toIdString(item));
+        else if (item && typeof item === "object") {
+          const id = item.id ?? item.markerId ?? item.mid;
+          if (isIdPrimitive(id)) out.push(toIdString(id));
+        }
+      }
+      return out;
+    }
+    if (typeof v === "object") {
+      return Object.entries(v)
+        .filter(([, val]) => val === true || (typeof val === "string" && /^\d+$/.test(val)))
+        .map(([id, val]) => (typeof val === "string" && /^\d+$/.test(val) ? val : toIdString(id)));
+    }
+    return [];
+  }
+
+  /** Merge many partial maps into one { type: Set<id> }. Returns count of added IDs. */
   function mergeInto(target, partial) {
-    if (!partial || typeof partial !== "object") return;
+    if (!partial || typeof partial !== "object") return 0;
+    let added = 0;
     for (const [rawKey, ids] of Object.entries(partial)) {
       const key = normalizeTypeKey(rawKey);
       if (!key) continue;
+      const list = extractIdList(ids);
+      if (!list.length) continue;
       if (!target[key]) target[key] = new Set();
-      const list = Array.isArray(ids) ? ids : ids && typeof ids === "object" ? Object.keys(ids) : [];
       for (const id of list) {
         if (id == null || id === "") continue;
-        target[key].add(toIdString(id));
+        const s = toIdString(id);
+        if (!target[key].has(s)) {
+          target[key].add(s);
+          added++;
+        }
       }
     }
+    return added;
   }
 
   function setsToArrays(mapOfSets) {
@@ -108,53 +170,81 @@
 
   function findReactStores() {
     const stores = [];
+    const seenStores = new Set();
     const roots = [
       document.getElementById("root"),
       document.getElementById("__next"),
       document.body,
     ].filter(Boolean);
 
+    function pushStore(obj) {
+      if (!obj || typeof obj !== "object" || seenStores.has(obj)) return;
+      seenStores.add(obj);
+      stores.push(obj);
+    }
+
     const visited = new WeakSet();
+    let walked = 0;
+    const MAX_NODES = 12000;
 
     function walkFiber(fiber, depth) {
-      if (!fiber || depth > 40 || visited.has(fiber)) return;
+      if (!fiber || depth > 120 || walked >= MAX_NODES || visited.has(fiber)) return;
       visited.add(fiber);
+      walked++;
 
       const props = fiber.memoizedProps || fiber.pendingProps;
       const state = fiber.memoizedState;
 
-      // Zustand / custom store on context value
+      // Zustand / Redux / custom store on context value
       const value = props?.value;
       if (value?.store && typeof value.store.getState === "function") {
         try {
-          stores.push(value.store.getState());
+          pushStore(value.store.getState());
         } catch (_) {}
       }
       if (value && typeof value.getState === "function") {
         try {
-          stores.push(value.getState());
+          pushStore(value.getState());
         } catch (_) {}
       }
 
-      // Direct state bags
+      // Direct state bags / hooks
       if (state && typeof state === "object") {
-        if (state.mapFound || state.foundIds || state.markersFound || state.progress) {
-          stores.push(state);
+        if (
+          state.mapFound ||
+          state.foundIds ||
+          state.markersFound ||
+          state.progress ||
+          state.foundMarkers ||
+          state.collected
+        ) {
+          pushStore(state);
         }
-        // linked list of hooks
         let s = state;
         let guard = 0;
-        while (s && guard++ < 30) {
-          if (s.memoizedState && typeof s.memoizedState === "object") {
-            const m = s.memoizedState;
-            if (m.mapFound || m.foundIds || m.markersFound) stores.push(m);
+        while (s && guard++ < 40) {
+          const m = s.memoizedState;
+          if (m && typeof m === "object") {
+            if (
+              m.mapFound ||
+              m.foundIds ||
+              m.markersFound ||
+              m.foundMarkers ||
+              m.collected ||
+              m.mapProgress ||
+              m.userProgress
+            ) {
+              pushStore(m);
+            }
           }
           s = s.next;
         }
       }
 
       if (props && typeof props === "object") {
-        if (props.mapFound || props.foundIds) stores.push(props);
+        if (props.mapFound || props.foundIds || props.markersFound || props.foundMarkers) {
+          pushStore(props);
+        }
       }
 
       walkFiber(fiber.child, depth + 1);
@@ -179,11 +269,11 @@
       if (!fiberKey) return;
       let fiber = btn[fiberKey];
       let guard = 0;
-      while (fiber && guard++ < 25) {
+      while (fiber && guard++ < 35) {
         const store = fiber.memoizedProps?.value?.store;
         if (store && typeof store.getState === "function") {
           try {
-            stores.push(store.getState());
+            pushStore(store.getState());
           } catch (_) {}
           break;
         }
@@ -198,40 +288,42 @@
     const partial = {};
     if (!state || typeof state !== "object") return partial;
 
-    // mapFound: { o5: number }  — only counts, not IDs (weak)
-    // foundIds / markersFound / collected: { o5: ["1","2"] } or { o5: { "1": true } }
+    // foundIds / markersFound / collected / progress / etc.
     const candidates = [
       state.foundIds,
       state.markersFound,
+      state.foundMarkers,
       state.collected,
       state.progress,
       state.mapProgress,
       state.found,
       state.userProgress,
+      state.marked,
+      state.markedIds,
     ];
 
     for (const c of candidates) {
       if (!c || typeof c !== "object") continue;
-      for (const [k, v] of Object.entries(c)) {
+      const entries = c instanceof Map ? [...c.entries()] : Object.entries(c);
+      for (const [k, v] of entries) {
         const key = normalizeTypeKey(k);
         if (!key) continue;
-        if (Array.isArray(v)) {
-          partial[key] = v.map(toIdString);
-        } else if (v && typeof v === "object") {
-          // set-like or id->bool
-          partial[key] = Object.entries(v)
-            .filter(([, val]) => val === true || val === 1 || typeof val === "string")
-            .map(([id, val]) => (typeof val === "string" && /^\d+$/.test(val) ? val : toIdString(id)));
+        const ids = extractIdList(v);
+        if (ids.length) {
+          partial[key] = (partial[key] || []).concat(ids);
         }
       }
     }
 
-    // Some builds keep a flat list: [{ type, id }, ...]
-    if (Array.isArray(state.foundList)) {
-      for (const item of state.foundList) {
-        const key = normalizeTypeKey(item.type || item.label || item.category);
+    // Flat lists: [{ type, id }, ...]
+    const flatLists = [state.foundList, state.markedList, state.collectedList];
+    for (const list of flatLists) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (!item || typeof item !== "object") continue;
+        const key = normalizeTypeKey(item.type || item.label || item.label_id || item.category);
         const id = item.id ?? item.markerId ?? item.mid;
-        if (key && id != null) {
+        if (key && isIdPrimitive(id)) {
           if (!partial[key]) partial[key] = [];
           partial[key].push(toIdString(id));
         }
@@ -255,12 +347,10 @@
       storages.push(sessionStorage);
     } catch (_) {}
 
-    const interesting = /progress|found|collect|marker|mapFound|gim_/i;
-
     for (const storage of storages) {
       for (let i = 0; i < storage.length; i++) {
         const key = storage.key(i);
-        if (!key || !interesting.test(key)) continue;
+        if (!key || SENSITIVE_KEY_RE.test(key) || !INTERESTING_STORAGE_RE.test(key)) continue;
         let raw;
         try {
           raw = storage.getItem(key);
@@ -270,29 +360,22 @@
         if (!raw || raw.length < 2) continue;
         try {
           const data = JSON.parse(raw);
-          if (data && typeof data === "object") {
-            // direct by_type shape
-            if (Object.keys(data).some((k) => /^o\d+$/i.test(k))) {
-              mergeInto(
-                Object.fromEntries(
-                  Object.entries(data).map(([k, v]) => [k, new Set(Array.isArray(v) ? v.map(String) : [])])
-                ),
-                null
-              );
-              for (const [k, v] of Object.entries(data)) {
-                const nk = normalizeTypeKey(k);
-                if (nk && Array.isArray(v)) partial[nk] = v.map(toIdString);
-              }
+          if (!data || typeof data !== "object") continue;
+          // direct by_type shape
+          if (Object.keys(data).some((k) => /^o\d+$/i.test(k))) {
+            for (const [k, v] of Object.entries(data)) {
+              const nk = normalizeTypeKey(k);
+              const ids = extractIdList(v);
+              if (nk && ids.length) partial[nk] = (partial[nk] || []).concat(ids);
             }
-            // nested
-            const nested = data.by_type || data.foundIds || data.progress || data.mapFound;
-            if (nested && typeof nested === "object") {
-              for (const [k, v] of Object.entries(nested)) {
-                const nk = normalizeTypeKey(k);
-                if (!nk) continue;
-                if (Array.isArray(v)) partial[nk] = v.map(toIdString);
-                else if (typeof v === "object") partial[nk] = Object.keys(v).map(toIdString);
-              }
+          }
+          // nested
+          const nested = data.by_type || data.foundIds || data.markersFound || data.progress || data.collected;
+          if (nested && typeof nested === "object") {
+            for (const [k, v] of Object.entries(nested)) {
+              const nk = normalizeTypeKey(k);
+              const ids = extractIdList(v);
+              if (nk && ids.length) partial[nk] = (partial[nk] || []).concat(ids);
             }
           }
         } catch (_) {}
@@ -302,7 +385,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Source 3: window for public cloud progress (Free Cloud Save)
+  // Source 3: public cloud progress (Free Cloud Save)
   // ---------------------------------------------------------------------------
 
   async function tryFetchCloudProgress() {
@@ -312,10 +395,10 @@
     ];
     for (const url of urls) {
       try {
-        const res = await fetch(url, { credentials: "include", cache: "no-store" });
+        // Server returns Access-Control-Allow-Origin: *, so credentials must be "omit"
+        const res = await fetch(url, { credentials: "omit", cache: "no-store" });
         if (!res.ok) continue;
         const data = await res.json();
-        // Expect various shapes
         if (data && typeof data === "object") {
           if (data.by_type || data.foundIds || data.progress) {
             return data.by_type || data.foundIds || data.progress;
@@ -344,6 +427,246 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Diagnostics (schema / key names / shapes only — NO secrets or tokens)
+  // ---------------------------------------------------------------------------
+
+  function describeValueShape(v) {
+    if (v === null) return "null";
+    if (v === undefined) return "undefined";
+    if (v instanceof Set) return `Set(${v.size})`;
+    if (v instanceof Map) {
+      const sampleKeys = [...v.keys()].slice(0, 6).map((k) => (SENSITIVE_KEY_RE.test(String(k)) ? "[redacted]" : String(k)));
+      return `Map(${v.size})[${sampleKeys.join(",")}]`;
+    }
+    if (Array.isArray(v)) {
+      const firstType = v.length ? typeof v[0] : "";
+      return `Array(${v.length}${firstType ? ":" + firstType : ""})`;
+    }
+    if (typeof v === "object") {
+      const keys = Object.keys(v);
+      const sampleKeys = keys.slice(0, 10).map((k) => {
+        if (SENSITIVE_KEY_RE.test(k)) return `${k}:[redacted]`;
+        const iv = v[k];
+        if (iv instanceof Set) return `${k}:Set(${iv.size})`;
+        if (iv instanceof Map) return `${k}:Map(${iv.size})`;
+        if (Array.isArray(iv)) return `${k}:Arr(${iv.length})`;
+        if (iv && typeof iv === "object") return `${k}:Obj(${Object.keys(iv).length})`;
+        return `${k}:${typeof iv}`;
+      });
+      return `Obj(${keys.length}){${sampleKeys.join(", ")}}`;
+    }
+    return typeof v;
+  }
+
+  function inspectStorage(storage) {
+    const out = [];
+    if (!storage) return out;
+    try {
+      for (let i = 0; i < storage.length; i++) {
+        const key = storage.key(i);
+        if (!key) continue;
+        if (SENSITIVE_KEY_RE.test(key)) {
+          out.push({ key, redacted: true });
+          continue;
+        }
+        let raw = "";
+        try {
+          raw = storage.getItem(key) || "";
+        } catch (_) {}
+        const item = { key, len: raw.length };
+        if (raw.length >= 2 && (raw[0] === "{" || raw[0] === "[")) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+              item.shape = `Array(${parsed.length})`;
+            } else if (parsed && typeof parsed === "object") {
+              item.shape = `Obj(${Object.keys(parsed).length})`;
+              item.topKeys = Object.keys(parsed).slice(0, 12).map((k) => (SENSITIVE_KEY_RE.test(k) ? "[redacted]" : k));
+            }
+          } catch (_) {
+            item.shape = "invalid_json";
+          }
+        } else {
+          item.shape = "string";
+        }
+        out.push(item);
+      }
+    } catch (e) {
+      out.push({ error: String(e) });
+    }
+    return out.slice(0, 80);
+  }
+
+  async function inspectIndexedDB() {
+    const report = { supported: false, dbs: [] };
+    if (typeof indexedDB === "undefined" || typeof indexedDB.databases !== "function") {
+      return report;
+    }
+    report.supported = true;
+    try {
+      const list = await indexedDB.databases();
+      for (const info of list.slice(0, 20)) {
+        const name = info.name || "";
+        const dbEntry = { name, version: info.version };
+        if (!name || SENSITIVE_KEY_RE.test(name)) {
+          dbEntry.skipped = "sensitive_name";
+          report.dbs.push(dbEntry);
+          continue;
+        }
+        try {
+          const db = await new Promise((resolve, reject) => {
+            const req = indexedDB.open(name);
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+          });
+          dbEntry.stores = [];
+          for (const storeName of [...db.objectStoreNames].slice(0, 15)) {
+            const storeInfo = { name: storeName };
+            if (SENSITIVE_KEY_RE.test(storeName)) {
+              storeInfo.skipped = "sensitive_name";
+              dbEntry.stores.push(storeInfo);
+              continue;
+            }
+            try {
+              const tx = db.transaction(storeName, "readonly");
+              const st = tx.objectStore(storeName);
+              storeInfo.count = await new Promise((resolve) => {
+                const c = st.count();
+                c.onsuccess = () => resolve(c.result);
+                c.onerror = () => resolve(-1);
+              });
+              const firstKey = await new Promise((resolve) => {
+                const c = st.openCursor();
+                c.onsuccess = () => {
+                  const cur = c.result;
+                  if (!cur) return resolve(null);
+                  const val = cur.value;
+                  resolve({
+                    keyType: typeof cur.key,
+                    valShape: val && typeof val === "object" ? describeValueShape(val) : typeof val,
+                  });
+                };
+                c.onerror = () => resolve(null);
+              });
+              if (firstKey) storeInfo.sample = firstKey;
+            } catch (se) {
+              storeInfo.error = String(se);
+            }
+            dbEntry.stores.push(storeInfo);
+          }
+          db.close();
+        } catch (de) {
+          dbEntry.error = String(de);
+        }
+        report.dbs.push(dbEntry);
+      }
+    } catch (e) {
+      report.error = String(e);
+    }
+    return report;
+  }
+
+  async function inspectLemonApi() {
+    const urls = [
+      "https://game-data.lemonapi.com/gim/collect_progress.v1.json",
+      "https://game-data.lemonapi.com/gim/collect_progress.json",
+    ];
+    const results = [];
+    for (const url of urls) {
+      try {
+        const res = await fetch(url, { credentials: "omit", cache: "no-store" });
+        const item = { url, status: res.status, ok: res.ok };
+        if (res.ok) {
+          const data = await res.json();
+          if (data && typeof data === "object") {
+            item.topKeys = Object.keys(data).slice(0, 12);
+          }
+        }
+        results.push(item);
+      } catch (e) {
+        results.push({ url, error: String(e) });
+      }
+    }
+    return results;
+  }
+
+  async function diagnose() {
+    const roots = [
+      ["#root", document.getElementById("root")],
+      ["#__next", document.getElementById("__next")],
+      ["body", document.body],
+    ];
+    const reactRoots = roots
+      .filter(([, el]) => el && Object.keys(el).some((k) => k.startsWith("__react")))
+      .map(([name]) => name);
+
+    const stores = findReactStores();
+    const storeSummaries = [];
+    const seenSig = new Set();
+    for (const st of stores) {
+      if (!st || typeof st !== "object") continue;
+      const allKeys = Object.keys(st);
+      const sig = allKeys.slice(0, 40).join("|");
+      if (seenSig.has(sig)) continue;
+      seenSig.add(sig);
+      const summary = {
+        keyCount: allKeys.length,
+        keys: allKeys.slice(0, 35).map((k) => (SENSITIVE_KEY_RE.test(k) ? `${k}:[redacted]` : k)),
+        interesting: {},
+      };
+      for (const k of allKeys) {
+        if (SENSITIVE_KEY_RE.test(k)) continue;
+        if (INTERESTING_STORE_KEY_RE.test(k)) {
+          summary.interesting[k] = describeValueShape(st[k]);
+        }
+      }
+      if (st.mapFound && typeof st.mapFound === "object" && !SENSITIVE_KEY_RE.test("mapFound")) {
+        const mfKeys = Object.keys(st.mapFound);
+        summary.mapFoundSample = {
+          count: mfKeys.length,
+          entries: mfKeys.slice(0, 8).map((k) => [k, describeValueShape(st.mapFound[k])]),
+        };
+      }
+      storeSummaries.push(summary);
+      if (storeSummaries.length >= 12) break;
+    }
+
+    const interestingGlobals = [];
+    try {
+      for (const k of Object.getOwnPropertyNames(window)) {
+        if (SENSITIVE_KEY_RE.test(k)) continue;
+        if (/map|marker|found|progress|store|redux|zustand|gim|appsample|markAsFound/i.test(k)) {
+          interestingGlobals.push(`${k}:${typeof window[k]}`);
+        }
+      }
+    } catch (_) {}
+
+    const filterBtns = document.querySelectorAll("button[title] img[src*='marker']").length;
+    const allTitledBtns = document.querySelectorAll("button[title]").length;
+    const idb = await inspectIndexedDB();
+    const lemon = await inspectLemonApi();
+
+    return {
+      version: VERSION,
+      url: location.href.split("?")[0],
+      title: document.title,
+      ready: document.readyState,
+      react: {
+        roots: reactRoots,
+        storesFound: stores.length,
+        storeSummaries,
+        filterMarkerBtns: filterBtns,
+        allTitledBtns,
+      },
+      globals: interestingGlobals.slice(0, 40),
+      localStorage: inspectStorage(typeof localStorage !== "undefined" ? localStorage : null),
+      sessionStorage: inspectStorage(typeof sessionStorage !== "undefined" ? sessionStorage : null),
+      indexedDB: idb,
+      lemonapi: lemon,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
   // Public API
   // ---------------------------------------------------------------------------
 
@@ -357,34 +680,30 @@
 
     // React stores
     const stores = findReactStores();
-    let storeHit = false;
+    let storeAdded = 0;
     for (const st of stores) {
       const part = extractFromStoreState(st);
       if (Object.keys(part).length) {
-        mergeInto(acc, part);
-        storeHit = true;
+        storeAdded += mergeInto(acc, part);
       }
     }
-    if (storeHit) sources.push("react-store");
+    if (storeAdded > 0) sources.push("react-store");
 
     // Web storage
     const fromLs = extractFromWebStorage();
-    if (Object.keys(fromLs).length) {
-      mergeInto(acc, fromLs);
+    if (Object.keys(fromLs).length && mergeInto(acc, fromLs) > 0) {
       sources.push("web-storage");
     }
 
     // Cloud (may work when Free Cloud Save + public URL)
     const cloud = await tryFetchCloudProgress();
-    if (cloud && typeof cloud === "object") {
-      mergeInto(acc, cloud);
+    if (cloud && typeof cloud === "object" && mergeInto(acc, cloud) > 0) {
       sources.push("cloud-progress");
     }
 
     // DOM (usually empty for IDs)
     const dom = extractFromDomHints();
-    if (Object.keys(dom).length) {
-      mergeInto(acc, dom);
+    if (Object.keys(dom).length && mergeInto(acc, dom) > 0) {
       sources.push("dom");
     }
 
@@ -395,9 +714,10 @@
       total: totalCount(byType),
       meta: {
         version: VERSION,
-        url: typeof location !== "undefined" ? location.href : "",
+        url: typeof location !== "undefined" ? location.href.split("?")[0] : "",
         exportedAt: new Date().toISOString(),
         host: typeof location !== "undefined" ? location.host : "",
+        storesScanned: stores.length,
       },
     };
   }
@@ -501,6 +821,7 @@
     VERSION,
     collectProgress,
     exportProgress,
+    diagnose,
     quick,
     // for custom pipelines
     normalizeTypeKey,

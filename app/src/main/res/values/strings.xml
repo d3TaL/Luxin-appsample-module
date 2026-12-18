@@ -4,6 +4,7 @@
     <string name="btn_export">Экспорт меток</string>
     <string name="btn_reload">Перезагрузить карту</string>
     <string name="btn_share">Поделиться JSON</string>
+    <string name="btn_diagnose">Диагностика</string>
     <string name="btn_export_log">Экспорт лога</string>
     <string name="btn_copy_log">Копировать</string>
     <string name="btn_clear_log">Очистить</string>

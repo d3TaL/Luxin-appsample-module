@@ -56,6 +56,7 @@ class MainActivity : AppCompatActivity() {
     private var delayedDomCheckRunnable: Runnable? = null
     private var exportTimeoutRunnable: Runnable? = null
     private var renderProcessDead = false
+    private var autoDiagnosedOnce = false
 
     private val logLock = Any()
     private val uiLogLines = ArrayDeque<String>(MAX_UI_LOG_LINES)
@@ -98,6 +99,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnExport.setOnClickListener { runExport() }
         binding.btnReload.setOnClickListener { reloadMap() }
         binding.btnShare.setOnClickListener { shareLastExport() }
+        binding.btnDiagnose.setOnClickListener { runDiagnose(source = "button") }
         binding.btnExportLog.setOnClickListener { exportLog() }
         binding.btnCopyLog.setOnClickListener { copyLog() }
         binding.btnClearLog.setOnClickListener { clearLogs() }
@@ -203,7 +205,8 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onCloseWindow(window: WebView?) {
-                uiLog("onCloseWindow")
+                val cookieLen = getMapCookieLength()
+                uiLog("onCloseWindow mapCookieLen=$cookieLen")
                 closePopup()
             }
         }
@@ -501,7 +504,7 @@ class MainActivity : AppCompatActivity() {
         }
         binding.statusText.setText(R.string.status_exporting)
         binding.btnExport.isEnabled = false
-        uiLog("runExport url=${binding.webView.url}")
+        uiLog("runExport url=${binding.webView.url} mapCookieLen=${getMapCookieLength()}")
         injectExportLibrary()
 
         val js = """
@@ -576,6 +579,10 @@ class MainActivity : AppCompatActivity() {
             if (counted <= 0 && payload.length() == 0) {
                 binding.statusText.setText(R.string.status_empty)
                 binding.btnShare.isEnabled = false
+                if (!autoDiagnosedOnce) {
+                    autoDiagnosedOnce = true
+                    runDiagnose(source = "auto_empty")
+                }
                 return
             }
 
@@ -636,12 +643,8 @@ class MainActivity : AppCompatActivity() {
             else @Suppress("DEPRECATION") it.versionCode.toLong()
         }
         val wvPkg = WebView.getCurrentWebViewPackage()
-        val cookieLen = try {
-            CookieManager.getInstance().getCookie(MAP_URL)?.length ?: 0
-        } catch (_: Exception) {
-            -1
-        }
-        val currentUrl = if (renderProcessDead) "<render_process_dead>" else binding.webView.url
+        val cookieLen = getMapCookieLength()
+        val currentUrl = if (renderProcessDead) "<render_process_dead>" else redactSensitive(binding.webView.url.orEmpty())
         val currentTitle = if (renderProcessDead) "" else binding.webView.title
         val totalBlocked = blockedByHost.values.sumOf { it.get() }
 
@@ -724,6 +727,47 @@ class MainActivity : AppCompatActivity() {
         binding.logText.setText(R.string.log_placeholder)
     }
 
+    private fun runDiagnose(source: String) {
+        if (renderProcessDead) {
+            Toast.makeText(this, getString(R.string.status_render_gone, "dead"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        uiLog("runDiagnose source=$source url=${binding.webView.url} mapCookieLen=${getMapCookieLength()}")
+        injectExportLibrary()
+
+        val js = """
+            (async function(){
+              var B = '$BRIDGE_NAME';
+              try {
+                if (!window.AppSampleExport || typeof window.AppSampleExport.diagnose !== 'function') {
+                  window[B].log('DIAG error: diagnose unavailable');
+                  return;
+                }
+                var d = await window.AppSampleExport.diagnose();
+                window[B].log('DIAG ' + JSON.stringify(d));
+              } catch (e) {
+                window[B].log('DIAG error: ' + String(e));
+              }
+            })();
+        """.trimIndent()
+
+        binding.webView.evaluateJavascript(js, null)
+    }
+
+    private fun getMapCookieLength(): Int {
+        return try {
+            CookieManager.getInstance().getCookie(MAP_URL)?.length ?: 0
+        } catch (_: Exception) {
+            -1
+        }
+    }
+
+    private fun redactSensitive(input: String): String {
+        return SENSITIVE_PARAM_REGEX.replace(input) { match ->
+            match.groupValues[1] + "***"
+        }
+    }
+
     private fun reloadMap() {
         if (renderProcessDead) {
             recreate()
@@ -731,6 +775,7 @@ class MainActivity : AppCompatActivity() {
         }
         closePopup()
         cancelDelayedDomCheck()
+        autoDiagnosedOnce = false
         binding.statusText.setText(R.string.status_loading)
         binding.btnShare.isEnabled = false
         uiLog("reload $MAP_URL")
@@ -738,13 +783,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun uiLog(msg: String) {
-        Log.i(TAG, msg)
-        val line = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date()) + " " + msg
+        val safeMsg = redactSensitive(msg)
+        val logcatMsg = if (safeMsg.length > 3000) safeMsg.take(3000) + "…(truncated)" else safeMsg
+        Log.i(TAG, logcatMsg)
+        val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
+        val fullLine = "$ts $safeMsg"
+        val uiLine = if (fullLine.length > MAX_UI_LINE_LEN) {
+            fullLine.take(MAX_UI_LINE_LEN) + "… [полный текст в экспорте]"
+        } else {
+            fullLine
+        }
         synchronized(logLock) {
             if (fullLogLines.size >= MAX_FULL_LOG_LINES) fullLogLines.removeFirst()
-            fullLogLines.addLast(line)
+            fullLogLines.addLast(fullLine)
             if (uiLogLines.size >= MAX_UI_LOG_LINES) uiLogLines.removeFirst()
-            uiLogLines.addLast(line)
+            uiLogLines.addLast(uiLine)
         }
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
@@ -795,7 +848,13 @@ class MainActivity : AppCompatActivity() {
         private const val ASSET_JS = "appsample-export.js"
         private const val BRIDGE_NAME = "AppSampleAndroid"
         private const val MAX_UI_LOG_LINES = 120
+        private const val MAX_UI_LINE_LEN = 500
         private const val MAX_FULL_LOG_LINES = 5000
+
+        private val SENSITIVE_PARAM_REGEX = Regex(
+            """((?:[?&#]|%26)(?:code|state|sidt|rapt|rart|apiKey|apikey|key|part|dsh|as|gsessionid|SID|token|id_token|access_token|refresh_token|auth|sig|signature|client_id)(?:=|%3D))(?:(?!%26)[^&#\s"'])+""",
+            RegexOption.IGNORE_CASE,
+        )
 
         private const val FALLBACK_CHROME_UA =
             "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 " +
