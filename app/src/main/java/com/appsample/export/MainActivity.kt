@@ -34,6 +34,7 @@ import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.appsample.export.databinding.ActivityMainBinding
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -460,16 +461,16 @@ class MainActivity : AppCompatActivity() {
                   try { return decodeURIComponent(escape(s)); } catch (e2) { return s; }
                 }
               }
-              if (!window.AppSampleExport) {
+              if (!window.AppSampleExport || window.AppSampleExport.VERSION !== '2.0.0') {
                 try {
                   eval(decode('$exportScriptB64'));
-                  if (window[B] && window[B].log) window[B].log('lib injected ok');
+                  if (window[B] && window[B].log) window[B].log('lib v2 injected ok');
                 } catch (e) {
                   if (window[B] && window[B].log) window[B].log('eval error: ' + e);
                 }
               }
-              if (!window.AppSampleExport || window.__ASE_WIRED) return;
-              window.__ASE_WIRED = true;
+              if (!window.AppSampleExport || window.__ASE_WIRED_V2) return;
+              window.__ASE_WIRED_V2 = true;
               var orig = window.AppSampleExport.exportProgress.bind(window.AppSampleExport);
               window.AppSampleExport.exportProgress = async function(opts) {
                 opts = opts || {};
@@ -480,7 +481,8 @@ class MainActivity : AppCompatActivity() {
                 try {
                   window[B].onProgressJson(JSON.stringify({
                     type: 'APPSAMPLE_PROGRESS',
-                    payload: r.payload || {},
+                    format: r.format || opts.format || 'collected',
+                    payload: r.payload,
                     sources: r.sources || [],
                     total: r.total || 0,
                     meta: r.meta || {}
@@ -490,7 +492,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 return r;
               };
-              if (window[B] && window[B].log) window[B].log('bridge wired');
+              if (window[B] && window[B].log) window[B].log('bridge v2 wired');
             })();
         """.trimIndent()
 
@@ -519,12 +521,13 @@ class MainActivity : AppCompatActivity() {
                   return;
                 }
                 var r = await window.AppSampleExport.exportProgress({
-                  format: 'by_type', download: false, copy: false, postMessage: true
+                  format: 'collected', download: false, copy: false, postMessage: true
                 });
-                if (!window.__ASE_WIRED) {
+                if (!window.__ASE_WIRED_V2) {
                   window[B].onProgressJson(JSON.stringify({
                     type: 'APPSAMPLE_PROGRESS',
-                    payload: r.payload || {},
+                    format: r.format || 'collected',
+                    payload: r.payload || [],
                     sources: r.sources || [],
                     total: r.total || 0,
                     meta: r.meta || {}
@@ -556,17 +559,66 @@ class MainActivity : AppCompatActivity() {
         uiLog("progressJson len=${json.length}")
         try {
             val root = JSONObject(json)
+            val format = root.optString("format", "collected")
             val total = root.optInt("total", 0)
-            val payload = root.optJSONObject("payload") ?: JSONObject()
-            val error = root.optJSONObject("meta")?.optString("error").orEmpty()
+            val meta = root.optJSONObject("meta")
+            val error = meta?.optString("error").orEmpty()
             val sources = root.optJSONArray("sources")?.toString().orEmpty()
-            uiLog("total=$total types=${payload.length()} sources=$sources error=$error")
+            val arrPayload = root.optJSONArray("payload")
+            val objPayload = if (arrPayload == null) root.optJSONObject("payload") else null
+
+            uiLog(
+                "format=$format total=$total " +
+                    "arr=${arrPayload?.length() ?: -1} obj=${objPayload?.length() ?: -1} " +
+                    "withCoords=${meta?.optInt("withCoords", -1)} " +
+                    "withoutCoords=${meta?.optInt("withoutCoords", -1)} " +
+                    "catalog=${meta?.optInt("catalogSize", -1)} " +
+                    "signedIn=${meta?.optBoolean("signedIn", false)} " +
+                    "sources=$sources error=$error",
+            )
 
             if (error.isNotBlank() && error != "null") {
-                binding.statusText.text = getString(R.string.status_error, error)
+                val humanError = when (error) {
+                    "not_signed_in" -> "сначала войди в аккаунт Google"
+                    "cloud_loading" -> "прогресс ещё загружается из облака, повтори через пару секунд"
+                    "markers_loading" -> "каталог меток ещё загружается, подожди"
+                    "no_app_store" -> "не найден стор AppSample (подожди загрузки карты)"
+                    else -> error
+                }
+                binding.statusText.text = getString(R.string.status_error, humanError)
+                if (!autoDiagnosedOnce) {
+                    autoDiagnosedOnce = true
+                    runDiagnose(source = "auto_error_$error")
+                }
                 return
             }
 
+            if (arrPayload != null) {
+                val count = arrPayload.length()
+                if (count <= 0) {
+                    binding.statusText.setText(R.string.status_empty)
+                    binding.btnShare.isEnabled = false
+                    if (!autoDiagnosedOnce) {
+                        autoDiagnosedOnce = true
+                        runDiagnose(source = "auto_empty")
+                    }
+                    return
+                }
+                val labelIds = HashSet<Int>()
+                for (i in 0 until count) {
+                    val item = arrPayload.optJSONObject(i) ?: continue
+                    val lid = item.optInt("label_id", 0)
+                    if (lid > 0) labelIds.add(lid)
+                }
+                val file = saveCollectedExport(arrPayload)
+                lastExportFile = file
+                binding.btnShare.isEnabled = true
+                binding.statusText.text = getString(R.string.status_done, count, labelIds.size)
+                Toast.makeText(this, "Сохранено: ${file.name}", Toast.LENGTH_SHORT).show()
+                return
+            }
+
+            val payload = objPayload ?: JSONObject()
             var counted = total
             if (counted <= 0 && payload.length() > 0) {
                 val keys = payload.keys()
@@ -599,6 +651,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun saveCollectedExport(array: JSONArray): File {
+        val dir = File(filesDir, "exports").apply { mkdirs() }
+        val stamp = SimpleDateFormat("yyyy-MM-dd_HHmmss", Locale.US).format(Date())
+        val file = File(dir, "appsample-collected-$stamp.json")
+        val pretty = array.toString(2)
+        file.writeText(pretty, StandardCharsets.UTF_8)
+        File(dir, "appsample-collected.json").writeText(pretty, StandardCharsets.UTF_8)
+        uiLog("saved ${file.absolutePath} bytes=${file.length()} count=${array.length()}")
+        return file
+    }
+
     private fun saveExport(jsonBody: String): File {
         val dir = File(filesDir, "exports").apply { mkdirs() }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -622,7 +685,7 @@ class MainActivity : AppCompatActivity() {
                 Intent(Intent.ACTION_SEND).apply {
                     type = "application/json"
                     putExtra(Intent.EXTRA_STREAM, uri)
-                    putExtra(Intent.EXTRA_SUBJECT, "AppSample progress_by_type.json")
+                    putExtra(Intent.EXTRA_SUBJECT, file.name)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 },
                 getString(R.string.btn_share),
