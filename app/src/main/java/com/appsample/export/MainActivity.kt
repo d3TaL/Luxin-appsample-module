@@ -5,7 +5,10 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
@@ -32,7 +35,9 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.widget.ImageViewCompat
 import com.appsample.export.databinding.ActivityMainBinding
 import org.json.JSONArray
 import org.json.JSONObject
@@ -58,6 +63,7 @@ class MainActivity : AppCompatActivity() {
     private var exportTimeoutRunnable: Runnable? = null
     private var renderProcessDead = false
     private var autoDiagnosedOnce = false
+    private var isModuleMode = false
 
     private val logLock = Any()
     private val uiLogLines = ArrayDeque<String>(MAX_UI_LOG_LINES)
@@ -68,8 +74,30 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        isModuleMode = callingActivity != null || LuxinModuleContract.isLuxinAction(intent?.action)
+        val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val darkTheme = if (intent?.hasExtra(LuxinModuleContract.EXTRA_DARK_THEME) == true) {
+            intent.getBooleanExtra(LuxinModuleContract.EXTRA_DARK_THEME, systemDark)
+        } else {
+            systemDark
+        }
+        applyLuxinTheme(darkTheme)
+
+        val modeSubtitle = LuxinModuleContract.formatImportModeLabel(
+            intent?.getStringExtra(LuxinModuleContract.EXTRA_IMPORT_MODE),
+        )
+        if (modeSubtitle != null) {
+            binding.subtitleText.text = modeSubtitle
+            binding.subtitleText.visibility = View.VISIBLE
+        }
+        binding.btnExport.setText(
+            if (isModuleMode) R.string.btn_import_to_luxin else R.string.btn_export,
+        )
 
         ViewCompat.setOnApplyWindowInsetsListener(binding.root) { view, insets ->
             val bars = insets.getInsets(
@@ -85,7 +113,8 @@ class MainActivity : AppCompatActivity() {
 
         val wvPkg = WebView.getCurrentWebViewPackage()
         uiLog(
-            "init android=${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}) " +
+            "init moduleMode=$isModuleMode caller=${callingPackage ?: "none"} " +
+                "android=${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}) " +
                 "device=${Build.MANUFACTURER} ${Build.MODEL} " +
                 "webview=${wvPkg?.packageName ?: "unknown"} ${wvPkg?.versionName ?: "?"}",
         )
@@ -97,6 +126,14 @@ class MainActivity : AppCompatActivity() {
         resolvedUserAgent = buildCleanUserAgent()
         setupWebView(binding.webView, isPopup = false)
 
+        binding.btnBack.setOnClickListener {
+            setResult(RESULT_CANCELED)
+            finish()
+        }
+        binding.btnToggleDebug.setOnClickListener {
+            binding.debugPanel.visibility =
+                if (binding.debugPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
         binding.btnExport.setOnClickListener { runExport() }
         binding.btnReload.setOnClickListener { reloadMap() }
         binding.btnShare.setOnClickListener { shareLastExport() }
@@ -108,6 +145,47 @@ class MainActivity : AppCompatActivity() {
         binding.statusText.setText(R.string.status_loading)
         uiLog("loadUrl $MAP_URL")
         binding.webView.loadUrl(MAP_URL)
+    }
+
+    private fun applyLuxinTheme(darkTheme: Boolean) {
+        val bg = Color.parseColor(if (darkTheme) "#141319" else "#F3EBDC")
+        val surface = Color.parseColor(if (darkTheme) "#1C1B22" else "#FBF6EC")
+        val textPrimary = Color.parseColor(if (darkTheme) "#ECE5D8" else "#3B2F22")
+        val textSecondary = Color.parseColor(if (darkTheme) "#B3ECE5D8" else "#B33B2F22")
+        val gold = Color.parseColor(if (darkTheme) "#D3BC8E" else "#8C6A2F")
+        val onGold = Color.parseColor(if (darkTheme) "#2A2418" else "#FFFBF3")
+        val divider = Color.parseColor(if (darkTheme) "#26D3BC8E" else "#338C6A2F")
+        val logBg = Color.parseColor(if (darkTheme) "#26000000" else "#143B2F22")
+
+        binding.rootLayout.setBackgroundColor(bg)
+        binding.topBar.setBackgroundColor(surface)
+        binding.panel.setBackgroundColor(surface)
+        binding.topDivider.setBackgroundColor(divider)
+        binding.bottomDivider.setBackgroundColor(divider)
+        binding.logScroll.setBackgroundColor(logBg)
+
+        binding.titleText.setTextColor(textPrimary)
+        binding.subtitleText.setTextColor(textSecondary)
+        binding.statusText.setTextColor(textSecondary)
+        binding.logText.setTextColor(textSecondary)
+
+        val iconTint = ColorStateList.valueOf(textPrimary)
+        val mutedTint = ColorStateList.valueOf(textSecondary)
+        ImageViewCompat.setImageTintList(binding.btnBack, iconTint)
+        ImageViewCompat.setImageTintList(binding.btnReload, mutedTint)
+        ImageViewCompat.setImageTintList(binding.btnToggleDebug, mutedTint)
+
+        binding.btnExport.backgroundTintList = ColorStateList.valueOf(gold)
+        binding.btnExport.setTextColor(onGold)
+        binding.btnDiagnose.setTextColor(gold)
+        binding.btnExportLog.setTextColor(gold)
+        binding.btnCopyLog.setTextColor(gold)
+        binding.btnClearLog.setTextColor(textSecondary)
+        binding.btnShare.setTextColor(gold)
+
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.isAppearanceLightStatusBars = !darkTheme
+        controller.isAppearanceLightNavigationBars = !darkTheme
     }
 
     private fun buildCleanUserAgent(): String {
@@ -614,7 +692,11 @@ class MainActivity : AppCompatActivity() {
                 lastExportFile = file
                 binding.btnShare.isEnabled = true
                 binding.statusText.text = getString(R.string.status_done, count, labelIds.size)
-                Toast.makeText(this, "Сохранено: ${file.name}", Toast.LENGTH_SHORT).show()
+                if (isModuleMode) {
+                    deliverResultToHost(file, count, labelIds.size)
+                } else {
+                    Toast.makeText(this, "Сохранено: ${file.name}", Toast.LENGTH_SHORT).show()
+                }
                 return
             }
 
@@ -643,7 +725,11 @@ class MainActivity : AppCompatActivity() {
             lastExportFile = file
             binding.btnShare.isEnabled = true
             binding.statusText.text = getString(R.string.status_done, counted, payload.length())
-            Toast.makeText(this, "Сохранено: ${file.name}", Toast.LENGTH_SHORT).show()
+            if (isModuleMode) {
+                deliverResultToHost(file, counted, payload.length())
+            } else {
+                Toast.makeText(this, "Сохранено: ${file.name}", Toast.LENGTH_SHORT).show()
+            }
         } catch (e: Exception) {
             Log.e(TAG, "parse", e)
             uiLog("parse error ${e.message}")
@@ -675,6 +761,22 @@ class MainActivity : AppCompatActivity() {
         File(dir, "progress_by_type.json").writeText(pretty, StandardCharsets.UTF_8)
         uiLog("saved ${file.absolutePath} bytes=${file.length()}")
         return file
+    }
+
+    private fun deliverResultToHost(file: File, markerCount: Int, labelCount: Int) {
+        val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+        val resultIntent = Intent().apply {
+            setDataAndType(uri, "application/json")
+            clipData = ClipData.newRawUri("appsample-collected", uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            putExtra(LuxinModuleContract.EXTRA_PROTOCOL_VERSION, LuxinModuleContract.PROTOCOL_VERSION)
+            putExtra(LuxinModuleContract.EXTRA_MARKER_COUNT, markerCount)
+            putExtra(LuxinModuleContract.EXTRA_LABEL_COUNT, labelCount)
+            putExtra(LuxinModuleContract.EXTRA_SOURCE_FORMAT, LuxinModuleContract.FORMAT_APPSAMPLE_COLLECTED)
+        }
+        uiLog("deliverResultToHost count=$markerCount labels=$labelCount uri=$uri")
+        setResult(RESULT_OK, resultIntent)
+        finish()
     }
 
     private fun shareLastExport() {

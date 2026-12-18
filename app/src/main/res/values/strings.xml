@@ -1,16 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">AppSample Export</string>
+    <string name="app_name">Luxin: модуль AppSample</string>
+    <string name="title_import">Импорт из AppSample</string>
+    <string name="btn_import_to_luxin">Импортировать в Luxin</string>
     <string name="btn_export">Экспорт меток</string>
     <string name="btn_reload">Перезагрузить карту</string>
+    <string name="btn_back">Назад</string>
+    <string name="btn_debug">Диагностика и лог</string>
     <string name="btn_share">Поделиться JSON</string>
     <string name="btn_diagnose">Диагностика</string>
     <string name="btn_export_log">Экспорт лога</string>
     <string name="btn_copy_log">Копировать</string>
     <string name="btn_clear_log">Очистить</string>
-    <string name="status_idle">Открой карту → войди Google → нажми «Экспорт меток»</string>
-    <string name="status_loading">Загрузка карты…</string>
-    <string name="status_exporting">Сбор меток…</string>
+    <string name="status_idle">Войди в Google на карте и нажми «Импортировать в Luxin»</string>
+    <string name="status_loading">Загрузка карты AppSample…</string>
+    <string name="status_exporting">Сбор отмеченных меток…</string>
     <string name="status_done">Готово: %1$d меток, %2$d типов</string>
     <string name="status_empty">Метки не найдены. Войди в аккаунт и подожди загрузки карты.</string>
     <string name="status_error">Ошибка: %1$s</string>

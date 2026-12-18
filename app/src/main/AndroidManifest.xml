@@ -3,6 +3,10 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <queries>
+        <package android:name="io.github.d3tal.luxin" />
+    </queries>
+
     <application
         android:allowBackup="true"
         android:icon="@android:drawable/ic_menu_mapmode"
@@ -11,19 +15,34 @@
         android:theme="@style/Theme.AppSampleExport"
         android:usesCleartextTraffic="false">
 
+        <!--
+            Headless Luxin add-on module: intentionally has NO MAIN/LAUNCHER intent-filter
+            so it never clutters the app drawer. Launched directly from Luxin inside Luxin's
+            task stack via ACTION_IMPORT_APPSAMPLE and returns the exported JSON via FileProvider.
+        -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
+                <action android:name="io.github.d3tal.luxin.module.ACTION_IMPORT_APPSAMPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
             <intent-filter>
                 <action android:name="com.appsample.export.ACTION_EXPORT" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
+
+            <meta-data
+                android:name="luxin.module.id"
+                android:value="appsample" />
+            <meta-data
+                android:name="luxin.module.protocol_version"
+                android:value="1" />
+            <meta-data
+                android:name="luxin.module.title"
+                android:value="AppSample" />
         </activity>
 
         <provider
